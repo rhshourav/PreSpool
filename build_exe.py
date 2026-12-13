@@ -1,19 +1,41 @@
 """Build dist/PreSpool.exe with PyInstaller. Created by rhshourav.
 
-Optional: drop a portable SumatraPDF.exe into assets/ before running this, and it
-is embedded in the exe for silent printing. assets/icon.ico becomes the exe icon and the
-window icon, and version_info.txt puts the author in the exe's file properties.
+Nothing has to be placed by hand. If assets\\ is missing, this script creates it:
+  * icon.ico / icon.png are rebuilt from the icon embedded in icon_data.py
+  * the official portable SumatraPDF is downloaded (it prints silently)
+Files you put in assets\\ yourself (or next to this script) are used instead.
+If the download is blocked, save the portable SumatraPDF .zip into assets\\ as it is
+(no unzipping needed) and build again. Set SUMATRA_URL to download from another address.
+Pass --offline to skip the download.
 """
+import base64
+import glob
 import importlib.util
+import io
 import os
 import subprocess
 import sys
 import sysconfig
+import time
+import urllib.request
+import zipfile
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-SUMATRA = os.path.join(ROOT, "assets", "SumatraPDF.exe")
-ICON = os.path.join(ROOT, "assets", "icon.ico")
+ASSETS = os.path.join(ROOT, "assets")
 VERSION = os.path.join(ROOT, "version_info.txt")
+SUMATRA_URL = "https://www.sumatrapdfreader.org/dl/rel/3.6.1/SumatraPDF-3.6.1-64.zip"  # official portable build
+SUMATRA_PAGE = "https://www.sumatrapdfreader.org/download-free-pdf-viewer"
+USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+
+
+def find(pattern):
+    """First match in assets\\ then next to this script. Installers are skipped."""
+    for folder in (ASSETS, ROOT):
+        for path in sorted(glob.glob(os.path.join(folder, pattern))):
+            if "install" not in os.path.basename(path).lower():
+                return path
+    return None
 
 
 def preflight():
@@ -28,8 +50,8 @@ def preflight():
             "    python -m pip install -r requirements.txt\n"
             "    python build_exe.py"
         )
-    needed = {"pymupdf": "pymupdf", "customtkinter": "customtkinter",
-              "pywin32": "win32print", "pyinstaller": "PyInstaller"}
+    needed = {"pymupdf": "pymupdf", "customtkinter": "customtkinter", "pywin32": "win32print",
+              "pystray": "pystray", "pillow": "PIL", "pyinstaller": "PyInstaller"}
     missing = [pkg for pkg, mod in needed.items() if importlib.util.find_spec(mod) is None]
     if missing:
         sys.exit(
@@ -38,8 +60,107 @@ def preflight():
         )
 
 
+def free_output():
+    """A running PreSpool.exe (it hides in the tray) stops PyInstaller from replacing it."""
+    target = os.path.join(ROOT, "dist", "PreSpool.exe")
+    for attempt in range(2):
+        if not os.path.exists(target):
+            return
+        try:
+            os.remove(target)
+            return
+        except PermissionError:
+            if attempt == 0:
+                print("dist\\PreSpool.exe is in use (PreSpool keeps running in the tray). Closing it...")
+                try:
+                    subprocess.run(["taskkill", "/F", "/IM", "PreSpool.exe"], capture_output=True,
+                                   stdin=subprocess.DEVNULL, timeout=30)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+                time.sleep(2)
+    sys.exit(
+        "Could not replace dist\\PreSpool.exe because something still has it open.\n"
+        "Quit PreSpool (tray icon > right-click > Quit) or run:  taskkill /F /IM PreSpool.exe\n"
+        "If it keeps happening, pause your antivirus scan of the dist folder, then build again."
+    )
+
+
+def make_icons():
+    if find("icon.ico") and find("icon.png"):
+        return
+    from PIL import Image
+
+    import icon_data
+
+    img = Image.open(io.BytesIO(base64.b64decode(icon_data.ICON_PNG_B64))).convert("RGBA")
+    os.makedirs(ASSETS, exist_ok=True)
+    if not find("icon.png"):
+        img.save(os.path.join(ASSETS, "icon.png"), optimize=True)
+    if not find("icon.ico"):
+        img.save(os.path.join(ASSETS, "icon.ico"), sizes=[(s, s) for s in (16, 24, 32, 48, 64, 128, 256)])
+    print("Created assets\\icon.ico and assets\\icon.png from the embedded icon.")
+
+
+def sumatra_exe_from_zip(data):
+    """The SumatraPDF .exe bytes inside a portable .zip. Raises if the zip is not the real thing."""
+    with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        exes = [n for n in zf.namelist() if n.lower().endswith(".exe") and "install" not in n.lower()]
+        if len(exes) != 1:
+            raise ValueError(f"expected one .exe in the zip, found {len(exes)}")
+        exe = zf.read(exes[0])
+    if len(exe) < 1_000_000 or exe[:2] != b"MZ":
+        raise ValueError("the file does not look like SumatraPDF")
+    return exe
+
+
+def save_sumatra(exe):
+    os.makedirs(ASSETS, exist_ok=True)
+    with open(os.path.join(ASSETS, "SumatraPDF.exe"), "wb") as f:
+        f.write(exe)
+    print(f"Saved assets\\SumatraPDF.exe ({len(exe) // 1024} KB).")
+
+
+def unpack_local_zip():
+    """Use a portable SumatraPDF .zip saved in assets\\ (or next to this script) as it is. True on success."""
+    path = find("SumatraPDF*.zip")
+    if not path:
+        return False
+    try:
+        with open(path, "rb") as f:
+            save_sumatra(sumatra_exe_from_zip(f.read()))
+        return True
+    except Exception as exc:
+        print(f"Could not use {os.path.basename(path)}: {exc}")
+        return False
+
+
+def fetch_sumatra():
+    """Download the official portable SumatraPDF into assets\\. Returns True on success."""
+    for url in [u for u in (os.environ.get("SUMATRA_URL"), SUMATRA_URL) if u]:
+        print(f"Downloading portable SumatraPDF from {url} ...")
+        try:
+            # urllib's default "Python-urllib" User-Agent is often answered with 403, so look like a browser.
+            req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "*/*"})
+            with urllib.request.urlopen(req, timeout=90) as resp:
+                data = resp.read()
+            save_sumatra(sumatra_exe_from_zip(data))
+            return True
+        except Exception as exc:
+            print(f"Could not download SumatraPDF: {exc}")
+    os.makedirs(ASSETS, exist_ok=True)
+    print(f"Get the 64-bit Portable (.zip) from {SUMATRA_PAGE}")
+    print(f"and save it in {ASSETS} as it is (no need to unzip), then build again.")
+    return False
+
+
 def main():
     preflight()
+    make_icons()
+    if not find("SumatraPDF*.exe"):
+        if not unpack_local_zip() and "--offline" not in sys.argv:
+            fetch_sumatra()
+    sumatra, icon, png = find("SumatraPDF*.exe"), find("icon.ico"), find("icon.png")
+
     cmd = [
         sys.executable, "-m", "PyInstaller",
         "--noconfirm", "--clean",
@@ -48,21 +169,35 @@ def main():
         "--collect-all", "customtkinter",  # themes, fonts, json assets
         "--hidden-import", "win32print",
         "--hidden-import", "win32api",
+        "--hidden-import", "win32event",       # used by the "Install printer" elevation
+        "--hidden-import", "win32process",
+        "--hidden-import", "win32com.shell.shell",
+        "--hidden-import", "pystray._win32",   # tray backend is chosen at runtime
     ]
-    if os.path.isfile(SUMATRA):
-        # "source;dest" on Windows. At runtime it lives in sys._MEIPASS/assets/
-        cmd += ["--add-data", f"{SUMATRA}{os.pathsep}assets"]
-        print("Bundling assets/SumatraPDF.exe for silent printing.")
+
+    def bundle(path):  # "source;dest" on Windows. At runtime it lives in sys._MEIPASS/assets/
+        cmd.extend(["--add-data", f"{path}{os.pathsep}assets"])
+
+    if sumatra:
+        bundle(sumatra)
+        print(f"Bundling {os.path.basename(sumatra)} for silent printing.")
     else:
-        print("NOTE: assets/SumatraPDF.exe not found. The exe will fall back to the Windows 'print' verb.")
-    if os.path.isfile(ICON):
-        cmd += ["--icon", ICON, "--add-data", f"{ICON}{os.pathsep}assets"]
+        print("WARNING: SumatraPDF is not bundled. Printing will fall back to the Windows 'print' command,")
+        print("         which often fails (Edge cannot print silently). Save the SumatraPDF .zip into assets\\ and build again.")
+    if icon:
+        cmd.extend(["--icon", icon])
+        bundle(icon)
+    if png:
+        bundle(png)
     if os.path.isfile(VERSION):
-        cmd += ["--version-file", VERSION]
+        cmd.extend(["--version-file", VERSION])
     cmd.append(os.path.join(ROOT, "app.py"))
 
+    free_output()
     subprocess.check_call(cmd, cwd=ROOT)
-    print("\nDone: dist/PreSpool.exe")
+    print("\nDone: dist\\PreSpool.exe")
+    print("  icon:       " + ("yes" if icon else "NO"))
+    print("  SumatraPDF: " + ("bundled (silent printing)" if sumatra else "NOT bundled - printing will probably fail"))
 
 
 if __name__ == "__main__":

@@ -1,4 +1,7 @@
-"""PreSpool - Windows printer enumeration and silent printing."""
+"""PreSpool - Windows printer enumeration and silent printing.
+Created by rhshourav.
+"""
+import glob
 import os
 import subprocess
 import sys
@@ -12,6 +15,8 @@ try:
 except ImportError:  # lets the engine be tested off Windows
     HAVE_WIN32 = False
 
+VIRTUAL_NAME = "PreSpool"  # the Windows printer queue that other apps print to
+
 
 def resource_path(relative: str) -> str:
     """Resolve a bundled resource in dev mode and inside a PyInstaller exe."""
@@ -19,26 +24,45 @@ def resource_path(relative: str) -> str:
     return os.path.join(base, relative)
 
 
-def find_sumatra() -> str | None:
-    """Look for SumatraPDF.exe inside the bundle, then next to the exe/script."""
+def find_asset(pattern: str) -> str | None:
+    """Find a bundled file (icon, SumatraPDF) in assets\\ or beside the program. Installers are skipped."""
     app_dir = os.path.dirname(
         sys.executable if getattr(sys, "frozen", False) else os.path.abspath(__file__)
     )
-    candidates = [
-        resource_path(os.path.join("assets", "SumatraPDF.exe")),
-        resource_path("SumatraPDF.exe"),
-        os.path.join(app_dir, "assets", "SumatraPDF.exe"),
-        os.path.join(app_dir, "SumatraPDF.exe"),
-    ]
-    return next((p for p in candidates if os.path.isfile(p)), None)
+    for folder in (resource_path("assets"), resource_path(""), os.path.join(app_dir, "assets"), app_dir):
+        for path in sorted(glob.glob(os.path.join(folder, pattern))):
+            if "install" not in os.path.basename(path).lower():
+                return path
+    return None
 
 
-def list_printers() -> list[str]:
-    """All local and network printers visible to this Windows account."""
+def find_sumatra() -> str | None:
+    return find_asset("SumatraPDF*.exe")
+
+
+def all_printers() -> list[str]:
+    """Every local and network printer visible to this Windows account."""
     if not HAVE_WIN32:
         return []
     flags = win32print.PRINTER_ENUM_LOCAL | win32print.PRINTER_ENUM_CONNECTIONS
     return sorted({p[2] for p in win32print.EnumPrinters(flags)}, key=str.lower)
+
+
+def list_printers() -> list[str]:
+    """Real printers only. The PreSpool queue is never a valid target (it would loop)."""
+    return [n for n in all_printers() if n.lower() != VIRTUAL_NAME.lower()]
+
+
+def real_default_printer() -> str | None:
+    """The Windows default printer, unless that is PreSpool itself."""
+    name = default_printer()
+    return name if name and name.lower() != VIRTUAL_NAME.lower() else None
+
+
+def set_default_printer(name: str) -> None:
+    if not HAVE_WIN32:
+        raise RuntimeError("Needs Windows with pywin32 installed.")
+    win32print.SetDefaultPrinter(name)
 
 
 def default_printer() -> str | None:
@@ -70,7 +94,13 @@ def _print_with_shell(pdf_path: str, printer: str, log, wait_seconds: int) -> No
     original = default_printer()
     try:
         win32print.SetDefaultPrinter(printer)
-        win32api.ShellExecute(0, "print", pdf_path, None, ".", 0)
+        try:
+            win32api.ShellExecute(0, "print", pdf_path, None, ".", 0)
+        except Exception as exc:
+            raise RuntimeError(
+                f"Windows could not print the PDF with its default PDF app ({exc}). "
+                "Rebuild with SumatraPDF bundled (build.bat does this), or make Adobe Reader the default PDF app."
+            ) from exc
         # ShellExecute returns before the viewer has spooled the job, so keep the
         # temporary default printer in place until the job has had time to start.
         log(f"Waiting {wait_seconds}s for the PDF handler to spool the job...")
@@ -83,6 +113,8 @@ def _print_with_shell(pdf_path: str, printer: str, log, wait_seconds: int) -> No
 def print_pdf(pdf_path: str, printer: str, log=print, fallback_wait: int = 20) -> None:
     if not HAVE_WIN32:
         raise RuntimeError("Printing needs Windows with pywin32 installed.")
+    if printer.lower() == VIRTUAL_NAME.lower():
+        raise RuntimeError("The target printer cannot be PreSpool itself. Pick the real printer in Settings.")
     exe = find_sumatra()
     if exe:
         _print_with_sumatra(exe, pdf_path, printer, log)
