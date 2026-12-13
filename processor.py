@@ -3,6 +3,12 @@
 Places two portrait pages side by side on one landscape sheet (or in booklet
 order), then rasterizes every sheet into a PNG-backed PDF so printer drivers
 never see vectors, transparencies or exotic fonts.
+
+Orientation: the finished PDF pages are PORTRAIT-sized with the landscape sheet
+rotated 90 degrees counter-clockwise inside them. Printer drivers default to
+portrait and most ignore an orientation request from the program that prints,
+so a landscape PDF gets shrunk onto a portrait sheet. A portrait page with the
+content already turned prints full size on any queue, whatever its default.
 """
 import os
 
@@ -103,8 +109,10 @@ def impose_and_flatten(
         total = len(imposed)
         for idx, page in enumerate(imposed):
             pix = page.get_pixmap(dpi=dpi, alpha=False)
-            img_page = flattened.new_page(width=width, height=height)
-            img_page.insert_image(img_page.rect, stream=pix.tobytes("png"))
+            # Portrait output page (height x width). The landscape sheet is turned
+            # 90 deg counter-clockwise into it, so it needs no landscape setting.
+            img_page = flattened.new_page(width=height, height=width)
+            img_page.insert_image(img_page.rect, stream=pix.tobytes("png"), rotate=90)
             pix = None  # release the large pixmap before the next sheet
             if progress_callback:
                 progress_callback((idx + 1) / total)

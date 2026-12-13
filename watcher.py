@@ -19,28 +19,34 @@ from processor import impose_and_flatten
 TEMP_DIR = os.path.join(tempfile.gettempdir(), "PreSpool")  # processed sheets live here briefly
 STABLE_SECONDS = 1.5   # file must stop changing this long before it is claimed
 POLL_SECONDS = 0.5
+RETRY_SECONDS = 30     # how often temp files that were still in use are tried again
 
 
-def _remove(path: str, tries: int = 10) -> None:
-    """Delete a file, retrying while the printing program still holds it."""
-    for _ in range(tries):
+def remove_file(path: str, tries: int = 10) -> bool:
+    """Delete a file, retrying while the printing program still holds it.
+
+    True if the file is gone (or was never there), False if something still has it open.
+    """
+    for attempt in range(tries):
         try:
             os.remove(path)
-            return
+            return True
         except FileNotFoundError:
-            return
+            return True
         except OSError:
-            time.sleep(1)
+            if attempt < tries - 1:
+                time.sleep(1)
+    return False
 
 
-def _sweep(folder: str, max_age: float = 24 * 3600) -> None:
+def sweep_old(folder: str, max_age: float = 24 * 3600) -> None:
     """Clear leftovers from crashes or earlier runs."""
     now = time.time()
     try:
         for name in os.listdir(folder):
             path = os.path.join(folder, name)
             if os.path.isfile(path) and now - os.path.getmtime(path) > max_age:
-                _remove(path, tries=1)
+                remove_file(path, tries=1)
     except OSError:
         pass
 
@@ -51,6 +57,8 @@ class SpoolWatcher(threading.Thread):
         super().__init__(daemon=True, name="PreSpoolWatcher")
         self.emit = emit
         self._halt = threading.Event()  # not "_stop": Thread already uses that name
+        self._stuck = []                # temp files that were still in use when we tried to delete them
+        self._stuck_checked = 0.0
 
     def stop(self) -> None:
         self._halt.set()
@@ -58,8 +66,8 @@ class SpoolWatcher(threading.Thread):
     def run(self) -> None:
         for folder in (winsetup.SPOOL_DIR, winsetup.JOBS_DIR, TEMP_DIR):
             os.makedirs(folder, exist_ok=True)
-        _sweep(TEMP_DIR)
-        _sweep(winsetup.JOBS_DIR)
+        sweep_old(TEMP_DIR)
+        sweep_old(winsetup.JOBS_DIR)
         self.emit("info", f"Watching for jobs printed to '{prn.VIRTUAL_NAME}'.")
         if not prn.find_sumatra():
             self.emit("info", "SumatraPDF is not bundled, so printing uses the Windows 'print' command. "
@@ -67,6 +75,7 @@ class SpoolWatcher(threading.Thread):
 
         seen, stable_since = None, 0.0
         while not self._halt.wait(POLL_SECONDS):
+            self._retry_stuck()
             try:
                 st = os.stat(winsetup.INCOMING)
             except OSError:
@@ -87,6 +96,23 @@ class SpoolWatcher(threading.Thread):
                 continue
             seen = None
             self._process(job)
+        self._retry_stuck(force=True)  # one last try before the watcher stops
+
+    def _discard(self, *paths: str) -> bool:
+        """Delete temp files. Any that are still in use are remembered and retried from the main loop."""
+        done = True
+        for path in paths:
+            if not remove_file(path):
+                self._stuck.append(path)
+                done = False
+        return done
+
+    def _retry_stuck(self, force: bool = False) -> None:
+        now = time.monotonic()
+        if not self._stuck or (not force and now - self._stuck_checked < RETRY_SECONDS):
+            return
+        self._stuck_checked = now
+        self._stuck = [p for p in self._stuck if not remove_file(p, tries=1)]
 
     def _pick_printer(self, cfg: dict) -> str:
         names = prn.list_printers()  # real printers only
@@ -105,6 +131,7 @@ class SpoolWatcher(threading.Thread):
         out = os.path.join(TEMP_DIR, os.path.splitext(os.path.basename(job))[0] + "_PreSpool.pdf")
         target = "the printer"
         try:
+            os.makedirs(TEMP_DIR, exist_ok=True)  # Disk Cleanup can remove it while PreSpool is running
             target = self._pick_printer(cfg)
             self.emit("info", f"Job received. Preparing it for {target}...")
             impose_and_flatten(job, out, cfg["paper"], int(cfg["dpi"]), cfg["layout"] == "Booklet")
@@ -122,9 +149,10 @@ class SpoolWatcher(threading.Thread):
                 os.replace(job, kept)  # never lose the user's original print
             except OSError:
                 kept = job
-            _remove(out)
+            self._discard(out)
             self.emit("error", f"Job failed: {exc}  The original was kept at {kept}")
             return
-        _remove(job)
-        _remove(out)
-        self.emit("ok", f"Sent to {target}. Temporary files removed.")
+        if self._discard(job, out):
+            self.emit("ok", f"Sent to {target}. Temporary files removed.")
+        else:
+            self.emit("ok", f"Sent to {target}. A temporary file is still in use and will be removed shortly.")

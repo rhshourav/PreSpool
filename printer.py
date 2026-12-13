@@ -77,7 +77,10 @@ def default_printer() -> str | None:
 def _print_with_sumatra(exe: str, pdf_path: str, printer: str, log) -> None:
     log("Printing silently with bundled SumatraPDF...")
     result = subprocess.run(
-        [exe, "-print-to", printer, "-print-settings", "landscape,fit", "-silent", pdf_path],
+        # No "landscape" here: Sumatra only rotates the content with it, never the paper. The
+        # PDF is already portrait-sized with the sheet turned inside it (see processor.py), so
+        # "fit" alone prints it full size on a printer queue left at its portrait default.
+        [exe, "-print-to", printer, "-print-settings", "fit", "-silent", pdf_path],
         stdin=subprocess.DEVNULL,  # a windowed exe has no valid stdin handle
         capture_output=True,
         text=True,

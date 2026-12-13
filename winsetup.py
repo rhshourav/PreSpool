@@ -73,12 +73,18 @@ def _powershell(script: str) -> None:
                     .replace("@PORT@", INCOMING.replace("'", "''"))
                     .replace("@DRIVER@", DRIVER))
     path = os.path.join(ROOT_DIR, "vp_setup.ps1")
-    with open(path, "w", encoding="utf-8-sig") as f:
-        f.write(script)
-    r = subprocess.run(
-        ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", path],
-        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=300, creationflags=NO_WINDOW,
-    )
+    try:
+        with open(path, "w", encoding="utf-8-sig") as f:
+            f.write(script)
+        r = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", path],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=300, creationflags=NO_WINDOW,
+        )
+    finally:
+        try:
+            os.remove(path)  # a throwaway script: never leave it behind, whatever happened
+        except OSError:
+            pass
     if r.returncode != 0:
         raise RuntimeError((r.stderr or r.stdout).strip() or f"PowerShell exited with code {r.returncode}")
 

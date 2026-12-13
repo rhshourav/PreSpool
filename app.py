@@ -15,6 +15,7 @@ import queue
 import sys
 import threading
 import tkinter as tk
+import uuid
 from tkinter import filedialog, messagebox
 
 # A --windowed exe has no console; argparse and print() must not crash.
@@ -29,7 +30,7 @@ import printer as prn
 import settings
 import winsetup
 from processor import PAPER_SIZES, default_output_path, impose_and_flatten
-from watcher import SpoolWatcher
+from watcher import TEMP_DIR, SpoolWatcher, remove_file, sweep_old
 
 try:
     import pystray
@@ -47,20 +48,40 @@ AUTHOR = "rhshourav"
 
 
 def run_job(pdf, printer_name, paper, booklet, dpi, do_print, out_dir, progress, log):
-    """Convert, save, and (optionally) print one file. Used by the window and --auto."""
-    out = default_output_path(pdf, out_dir)
-    log(f"Imposing and flattening at {dpi} DPI...")
-    impose_and_flatten(pdf, out, paper, dpi, booklet, progress_callback=lambda f: progress(0.9 * f))
-    log(f"Saved {out}")
-    if do_print:
-        if not printer_name:
-            raise RuntimeError("No printer selected.")
-        progress(0.92)
-        log(f"Sending to {printer_name}...")
-        prn.print_pdf(out, printer_name, log)
-        log("Print job sent.")
-    progress(1.0)
-    return out
+    """Convert, save, and (optionally) print one file. Used by the window and --auto.
+
+    Printing with no keep folder is a throwaway job: the sheets are made in a temporary
+    file that is deleted as soon as the printer has them. Saving, or printing with a keep
+    folder, leaves the processed PDF where the person asked for it.
+    """
+    if do_print and not printer_name:
+        raise RuntimeError("No printer selected.")
+    temporary = bool(do_print) and not out_dir
+    if temporary:
+        sweep_old(TEMP_DIR)  # leftovers from a crash, or from a file that was in use earlier
+        os.makedirs(TEMP_DIR, exist_ok=True)
+        stem = os.path.splitext(os.path.basename(pdf))[0][:40]
+        out = os.path.join(TEMP_DIR, f"{stem}_{uuid.uuid4().hex[:6]}_PreSpool.pdf")
+    else:
+        out = default_output_path(pdf, out_dir)
+    try:
+        log(f"Imposing and flattening at {dpi} DPI...")
+        impose_and_flatten(pdf, out, paper, dpi, booklet, progress_callback=lambda f: progress(0.9 * f))
+        if not temporary:
+            log(f"Saved {out}")
+        if do_print:
+            progress(0.92)
+            log(f"Sending to {printer_name}...")
+            prn.print_pdf(out, printer_name, log)
+            log("Print job sent.")
+        progress(1.0)
+        return f"Sent to {printer_name}." if temporary else out
+    finally:
+        if temporary:
+            if remove_file(out):
+                log("Temporary files removed.")
+            else:
+                log("A temporary file is still in use. PreSpool removes it the next time it starts.")
 
 
 def _short(path, n=52):
