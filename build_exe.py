@@ -7,6 +7,11 @@ Files you put in assets\\ yourself (or next to this script) are used instead.
 If the download is blocked, save the portable SumatraPDF .zip into assets\\ as it is
 (no unzipping needed) and build again. Set SUMATRA_URL to download from another address.
 Pass --offline to skip the download.
+
+Startup speed: a --onefile exe unpacks itself to a temp folder on every launch (a few seconds with
+PyMuPDF and customtkinter inside), and again each time it relaunches itself as administrator.
+`python build_exe.py --onedir` builds dist\\PreSpool\\PreSpool.exe instead, which starts almost at once.
+Ship the whole dist\\PreSpool folder. UPX is never used: compressed exes start slower and trip antivirus.
 """
 import base64
 import glob
@@ -25,6 +30,7 @@ ASSETS = os.path.join(ROOT, "assets")
 VERSION = os.path.join(ROOT, "version_info.txt")
 SUMATRA_URL = "https://www.sumatrapdfreader.org/dl/rel/3.6.1/SumatraPDF-3.6.1-64.zip"  # official portable build
 SUMATRA_PAGE = "https://www.sumatrapdfreader.org/download-free-pdf-viewer"
+ONEDIR = "--onedir" in sys.argv
 USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 
@@ -60,9 +66,14 @@ def preflight():
         )
 
 
+def exe_path():
+    parts = ("dist", "PreSpool", "PreSpool.exe") if ONEDIR else ("dist", "PreSpool.exe")
+    return os.path.join(ROOT, *parts)
+
+
 def free_output():
     """A running PreSpool.exe (it hides in the tray) stops PyInstaller from replacing it."""
-    target = os.path.join(ROOT, "dist", "PreSpool.exe")
+    target = exe_path()
     for attempt in range(2):
         if not os.path.exists(target):
             return
@@ -71,7 +82,7 @@ def free_output():
             return
         except PermissionError:
             if attempt == 0:
-                print("dist\\PreSpool.exe is in use (PreSpool keeps running in the tray). Closing it...")
+                print(os.path.relpath(target, ROOT) + " is in use (PreSpool keeps running in the tray). Closing it...")
                 try:
                     subprocess.run(["taskkill", "/F", "/IM", "PreSpool.exe"], capture_output=True,
                                    stdin=subprocess.DEVNULL, timeout=30)
@@ -79,7 +90,7 @@ def free_output():
                     pass
                 time.sleep(2)
     sys.exit(
-        "Could not replace dist\\PreSpool.exe because something still has it open.\n"
+        f"Could not replace {os.path.relpath(target, ROOT)} because something still has it open.\n"
         "Quit PreSpool (tray icon > right-click > Quit) or run:  taskkill /F /IM PreSpool.exe\n"
         "If it keeps happening, pause your antivirus scan of the dist folder, then build again."
     )
@@ -164,7 +175,7 @@ def main():
     cmd = [
         sys.executable, "-m", "PyInstaller",
         "--noconfirm", "--clean",
-        "--onefile", "--windowed",
+        "--onedir" if ONEDIR else "--onefile", "--windowed", "--noupx",
         "--name", "PreSpool",
         "--collect-all", "customtkinter",  # themes, fonts, json assets
         "--hidden-import", "win32print",
@@ -195,7 +206,7 @@ def main():
 
     free_output()
     subprocess.check_call(cmd, cwd=ROOT)
-    print("\nDone: dist\\PreSpool.exe")
+    print("\nDone: " + os.path.relpath(exe_path(), ROOT))
     print("  icon:       " + ("yes" if icon else "NO"))
     print("  SumatraPDF: " + ("bundled (silent printing)" if sumatra else "NOT bundled - printing will probably fail"))
 

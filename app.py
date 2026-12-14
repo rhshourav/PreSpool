@@ -14,6 +14,7 @@ import os
 import queue
 import sys
 import threading
+import time
 import tkinter as tk
 import uuid
 from tkinter import filedialog, messagebox
@@ -66,7 +67,9 @@ def run_job(pdf, printer_name, paper, booklet, dpi, do_print, out_dir, progress,
         out = default_output_path(pdf, out_dir)
     try:
         log(f"Imposing and flattening at {dpi} DPI...")
+        started = time.perf_counter()
         impose_and_flatten(pdf, out, paper, dpi, booklet, progress_callback=lambda f: progress(0.9 * f))
+        log(f"Sheets ready in {time.perf_counter() - started:.1f} s.")
         if not temporary:
             log(f"Saved {out}")
         if do_print:
