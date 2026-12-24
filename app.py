@@ -30,7 +30,7 @@ import customtkinter as ctk
 import printer as prn
 import settings
 import winsetup
-from processor import PAPER_SIZES, default_output_path, impose_and_flatten
+from processor import default_output_path, impose_and_flatten
 from watcher import TEMP_DIR, SpoolWatcher, remove_file, sweep_old
 
 try:
@@ -39,16 +39,28 @@ try:
 except ImportError:  # no tray: closing the window quits instead
     pystray = None
 
-LAYOUTS = {"2-Up Side-by-Side": False, "Booklet": True}
+LAYOUTS = {"2-Up": False, "Booklet": True}
 DPIS = {"150 DPI": 150, "200 DPI": 200, "300 DPI": 300}
-PAPER_FLAGS = {"a4": "A4 Landscape", "letter": "Letter Landscape"}
+PAPER_FLAGS = {"a4": "A4", "letter": "Letter"}
+ORIENTATION_FLAGS = {"landscape": "Landscape", "portrait": "Portrait"}
 MUTED = ("gray40", "gray65")
 STRONG = ("gray10", "gray90")
 NO_PRINTERS = "No printers found"
 AUTHOR = "rhshourav"
 
 
-def run_job(pdf, printer_name, paper, booklet, dpi, do_print, out_dir, progress, log):
+def describe_sheet(orientation, booklet):
+    """Plain-words preview of what the chosen orientation and layout produce."""
+    landscape = orientation == "Landscape"
+    where = "side by side" if landscape else "one above the other"
+    if booklet:
+        fold = "down" if landscape else "across"
+        return (f"Booklet: two pages {where}, printed double-sided (flip on short edge). "
+                f"Fold the stack {fold} the middle.")
+    return f"Two pages {where} on each sheet. Single or double-sided follows your printer's preference."
+
+
+def run_job(pdf, printer_name, paper, orientation, booklet, dpi, do_print, out_dir, progress, log):
     """Convert, save, and (optionally) print one file. Used by the window and --auto.
 
     Printing with no keep folder is a throwaway job: the sheets are made in a temporary
@@ -66,16 +78,18 @@ def run_job(pdf, printer_name, paper, booklet, dpi, do_print, out_dir, progress,
     else:
         out = default_output_path(pdf, out_dir)
     try:
-        log(f"Imposing and flattening at {dpi} DPI...")
+        layout = "booklet" if booklet else "2-up"
+        log(f"Imposing and flattening: {paper} {orientation.lower()}, {layout}, {dpi} DPI...")
         started = time.perf_counter()
-        impose_and_flatten(pdf, out, paper, dpi, booklet, progress_callback=lambda f: progress(0.9 * f))
+        impose_and_flatten(pdf, out, paper, dpi, booklet, progress_callback=lambda f: progress(0.9 * f),
+                           orientation=orientation)
         log(f"Sheets ready in {time.perf_counter() - started:.1f} s.")
         if not temporary:
             log(f"Saved {out}")
         if do_print:
             progress(0.92)
             log(f"Sending to {printer_name}...")
-            prn.print_pdf(out, printer_name, log)
+            prn.print_pdf(out, printer_name, log, paper=paper, booklet=booklet)
             log("Print job sent.")
         progress(1.0)
         return f"Sent to {printer_name}." if temporary else out
@@ -225,21 +239,26 @@ class App(ctk.CTk):
 
         # sheet options
         c = self._card(sf, 1)
-        c.columnconfigure((0, 1, 2), weight=1, uniform="opt")
-        paper = self.cfg["paper"] if self.cfg["paper"] in PAPER_SIZES else "A4 Landscape"
-        layout = self.cfg["layout"] if self.cfg["layout"] in LAYOUTS else "2-Up Side-by-Side"
+        c.columnconfigure((0, 1), weight=1, uniform="opt")
         dpi = next((k for k, v in DPIS.items() if v == self.cfg["dpi"]), "300 DPI")
-        self.paper_var, self.layout_var, self.dpi_var = (
-            ctk.StringVar(value=paper), ctk.StringVar(value=layout), ctk.StringVar(value=dpi))
-        for col, (title, var, values) in enumerate([
-            ("Paper size", self.paper_var, list(PAPER_SIZES)),
-            ("Layout", self.layout_var, list(LAYOUTS)),
-            ("Flatten quality", self.dpi_var, list(DPIS)),
+        self.paper_var = ctk.StringVar(value=self.cfg["paper"])
+        self.orientation_var = ctk.StringVar(value=self.cfg["orientation"])
+        self.layout_var = ctk.StringVar(value=self.cfg["layout"])
+        self.dpi_var = ctk.StringVar(value=dpi)
+        # Two-way choices are segmented buttons: both options stay visible, one click switches.
+        for i, (title, var, values, widget) in enumerate([
+            ("Paper size", self.paper_var, settings.PAPERS, ctk.CTkOptionMenu),
+            ("Orientation", self.orientation_var, settings.ORIENTATIONS, ctk.CTkSegmentedButton),
+            ("Layout", self.layout_var, settings.LAYOUTS, ctk.CTkSegmentedButton),
+            ("Flatten quality", self.dpi_var, DPIS, ctk.CTkOptionMenu),
         ]):
-            ctk.CTkLabel(c, text=title, font=bold).grid(row=0, column=col, sticky="w", padx=(16, 6), pady=(12, 0))
-            ctk.CTkOptionMenu(c, variable=var, values=values, dynamic_resizing=False,
-                              command=lambda _v: self._save()).grid(
-                row=1, column=col, sticky="ew", padx=(16 if col == 0 else 6, 6 if col < 2 else 16), pady=(0, 14))
+            row, col = divmod(i, 2)
+            padx = (16, 6) if col == 0 else (6, 16)
+            ctk.CTkLabel(c, text=title, font=bold).grid(row=2 * row, column=col, sticky="w", padx=padx, pady=(10, 0))
+            widget(c, variable=var, values=list(values), dynamic_resizing=False,
+                   command=lambda _v: self._save()).grid(row=2 * row + 1, column=col, sticky="ew", padx=padx)
+        self.sheet_hint = ctk.CTkLabel(c, text="", anchor="w", justify="left", wraplength=500, text_color=MUTED)
+        self.sheet_hint.grid(row=4, column=0, columnspan=2, sticky="w", padx=16, pady=(10, 12))
 
         # the PreSpool printer in Windows
         c = self._card(sf, 2)
@@ -287,7 +306,8 @@ class App(ctk.CTk):
         if chosen:
             self.cfg["printer"] = chosen
         self.cfg.update(
-            paper=self.paper_var.get(), layout=self.layout_var.get(), dpi=DPIS[self.dpi_var.get()],
+            paper=self.paper_var.get(), orientation=self.orientation_var.get(),
+            layout=self.layout_var.get(), dpi=DPIS[self.dpi_var.get()],
             watch=self.watch_var.get(), autostart=self.autostart_var.get(), keep_folder=self.keep_folder or "",
         )
         try:
@@ -298,9 +318,11 @@ class App(ctk.CTk):
 
     def _refresh_summary(self):
         target = self._chosen_printer() or "(no printer chosen)"
+        orientation = self.orientation_var.get()
         self.summary.configure(
-            text=f"Sends to {target}: {self.paper_var.get()}, {self.layout_var.get()}, "
+            text=f"Sends to {target}: {self.paper_var.get()} {orientation.lower()}, {self.layout_var.get()}, "
                  f"{self.dpi_var.get()}. Change these in Settings.")
+        self.sheet_hint.configure(text=describe_sheet(orientation, LAYOUTS[self.layout_var.get()]))
 
     def _refresh_state(self):
         self.state_label.configure(
@@ -503,8 +525,8 @@ class App(ctk.CTk):
         if do_print and not name:
             messagebox.showwarning("PreSpool", "No printer chosen. Pick one in Settings, or use Convert & Save Only.")
             return
-        args = (self.pdf, name, self.paper_var.get(), LAYOUTS[self.layout_var.get()],
-                DPIS[self.dpi_var.get()], do_print, self.keep_folder)
+        args = (self.pdf, name, self.paper_var.get(), self.orientation_var.get(),
+                LAYOUTS[self.layout_var.get()], DPIS[self.dpi_var.get()], do_print, self.keep_folder)
         self._set_busy(True)
         self.progress.set(0)
         self.status.configure(text="Working...")
@@ -555,6 +577,7 @@ def parse_args():
     p.add_argument("--save-only", action="store_true", help="with --auto: do not print")
     p.add_argument("--printer", help="with --auto: printer name (default: the saved one)")
     p.add_argument("--paper", choices=list(PAPER_FLAGS), help="default: the saved one")
+    p.add_argument("--orientation", choices=list(ORIENTATION_FLAGS), help="default: the saved one")
     p.add_argument("--booklet", action="store_true")
     p.add_argument("--dpi", type=int, choices=list(DPIS.values()), help="default: the saved one")
     p.add_argument("--out-dir", help="output folder (default: next to the original)")
@@ -568,6 +591,7 @@ def run_headless(args, pdfs):
     cfg = settings.load()
     name = args.printer or cfg["printer"] or prn.real_default_printer()
     paper = PAPER_FLAGS[args.paper] if args.paper else cfg["paper"]
+    orientation = ORIENTATION_FLAGS[args.orientation] if args.orientation else cfg["orientation"]
     booklet = args.booklet or cfg["layout"] == "Booklet"
     dpi = args.dpi or int(cfg["dpi"])
     out_dir = args.out_dir or cfg["keep_folder"] or None
@@ -581,7 +605,8 @@ def run_headless(args, pdfs):
     errors = []
     for pdf in pdfs:
         try:
-            run_job(pdf, name, paper, booklet, dpi, not args.save_only, out_dir, lambda f: None, lambda s: None)
+            run_job(pdf, name, paper, orientation, booklet, dpi, not args.save_only, out_dir,
+                    lambda f: None, lambda s: None)
         except Exception as exc:
             errors.append(f"{os.path.basename(pdf)}: {exc}")
         root.update()

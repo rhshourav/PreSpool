@@ -74,13 +74,24 @@ def default_printer() -> str | None:
         return None
 
 
-def _print_with_sumatra(exe: str, pdf_path: str, printer: str, log) -> None:
+def print_settings(paper: str, booklet: bool) -> str:
+    """SumatraPDF -print-settings for a finished PreSpool PDF.
+
+    Orientation is deliberately not listed: the PDF already carries it (see processor.py), and
+    Sumatra's "portrait"/"landscape" only rotate the content, never the paper. A booklet must be
+    double-sided, flipped on the short edge; that is right for landscape and portrait sheets alike.
+    2-Up keeps whatever single/double-sided preference the printer has.
+    """
+    options = ["fit", f"paper={paper}"]
+    if booklet:
+        options.append("duplexshort")
+    return ",".join(options)
+
+
+def _print_with_sumatra(exe: str, pdf_path: str, printer: str, settings: str, log) -> None:
     log("Printing silently with bundled SumatraPDF...")
     result = subprocess.run(
-        # No "landscape" here: Sumatra only rotates the content with it, never the paper. The
-        # PDF is already portrait-sized with the sheet turned inside it (see processor.py), so
-        # "fit" alone prints it full size on a printer queue left at its portrait default.
-        [exe, "-print-to", printer, "-print-settings", "fit", "-silent", pdf_path],
+        [exe, "-print-to", printer, "-print-settings", settings, "-silent", pdf_path],
         stdin=subprocess.DEVNULL,  # a windowed exe has no valid stdin handle
         capture_output=True,
         text=True,
@@ -113,13 +124,16 @@ def _print_with_shell(pdf_path: str, printer: str, log, wait_seconds: int) -> No
             win32print.SetDefaultPrinter(original)
 
 
-def print_pdf(pdf_path: str, printer: str, log=print, fallback_wait: int = 20) -> None:
+def print_pdf(pdf_path: str, printer: str, log=print, fallback_wait: int = 20,
+              paper: str = "A4", booklet: bool = False) -> None:
     if not HAVE_WIN32:
         raise RuntimeError("Printing needs Windows with pywin32 installed.")
     if printer.lower() == VIRTUAL_NAME.lower():
         raise RuntimeError("The target printer cannot be PreSpool itself. Pick the real printer in Settings.")
     exe = find_sumatra()
     if exe:
-        _print_with_sumatra(exe, pdf_path, printer, log)
+        _print_with_sumatra(exe, pdf_path, printer, print_settings(paper, booklet), log)
     else:
+        if booklet:
+            log("Set the printer to double-sided, flip on short edge: the Windows print command cannot.")
         _print_with_shell(pdf_path, printer, log, fallback_wait)

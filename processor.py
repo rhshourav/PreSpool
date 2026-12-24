@@ -1,14 +1,15 @@
 """PreSpool - PDF imposition + flattening engine.
 
-Places two portrait pages side by side on one landscape sheet (or in booklet
-order), then rasterizes every sheet into an image-only PDF so printer drivers
+Places two pages on one sheet side (side by side on a landscape sheet, one above
+the other on a portrait sheet), in reading or booklet order, then rasterizes every sheet into an image-only PDF so printer drivers
 never see vectors, transparencies or exotic fonts.
 
-Orientation: the finished PDF pages are PORTRAIT-sized with the landscape sheet
-rotated 90 degrees counter-clockwise inside them. Printer drivers default to
-portrait and most ignore an orientation request from the program that prints,
-so a landscape PDF gets shrunk onto a portrait sheet. A portrait page with the
-content already turned prints full size on any queue, whatever its default.
+Orientation: the page boxes in the finished PDF are always PORTRAIT-sized.
+Printer drivers default to portrait and most ignore an orientation request from
+the program that prints. A portrait sheet is stored as it is. A landscape sheet
+is stored turned 90 degrees counter-clockwise, and the page is flagged
+/Rotate 90: viewers show it upright in landscape, and SumatraPDF's auto-rotate
+turns it back, so it prints full size on portrait paper.
 
 Why this is fast
   * Every sheet is rendered once and its raw pixels are deflated straight into
@@ -31,16 +32,19 @@ try:
 except ImportError:  # older releases
     import fitz
 
-PAPER_SIZES = {
-    "A4 Landscape": (841.89, 595.28),
-    "Letter Landscape": (792.0, 612.0),
+PAPER_SIZES = {  # (short edge, long edge) in points
+    "A4": (595.28, 841.89),
+    "Letter": (612.0, 792.0),
 }
+ORIENTATIONS = ("Landscape", "Portrait")
 DPI_CHOICES = (150, 200, 300)
 DEFLATE_LEVEL = 1  # fastest zlib level. Sheets are mostly flat white, so it still shrinks them a lot.
 
 
 def compute_page_pairs(total_pages: int, booklet: bool = False):
-    """Return one (left, right) tuple of 0-based page indexes per printed side.
+    """Return one (first, second) tuple of 0-based page indexes per printed side.
+
+    The two slots are left and right on a landscape sheet, top and bottom on a portrait one.
 
     None means "leave this slot blank".
     """
@@ -62,6 +66,16 @@ def compute_page_pairs(total_pages: int, booklet: bool = False):
         left -= 2
         right += 2
     return pairs
+
+
+def sheet_size(paper_size: str, orientation: str):
+    """(width, height) of the finished sheet. Unknown values are an error, never a silent default."""
+    if paper_size not in PAPER_SIZES:
+        raise ValueError(f"Unknown paper size: {paper_size!r}")
+    if orientation not in ORIENTATIONS:
+        raise ValueError(f"Unknown orientation: {orientation!r}")
+    short, long = PAPER_SIZES[paper_size]
+    return (long, short) if orientation == "Landscape" else (short, long)
 
 
 def default_output_path(input_pdf: str, output_dir: str | None = None) -> str:
@@ -93,13 +107,15 @@ def _sheet_bytes(pix):
 def _write_pdf(path: str, width: float, height: float, sheets) -> None:
     """Write one full-page image per sheet. The data is already deflated, so this is plain file I/O.
 
-    `width` x `height` is the landscape sheet. Each PDF page is portrait (height x width) and the
-    image is turned 90 degrees counter-clockwise inside it, fitted and centred with its aspect ratio
-    kept (what PyMuPDF's insert_image(keep_proportion=True, rotate=90) did). The matrix sends the
-    image's x axis up the page and its y axis to the left, so the origin lands bottom-right.
+    `width` x `height` is the finished sheet. Each PDF page box is portrait, and the image is fitted
+    and centred in it with its aspect ratio kept. For a landscape sheet the image is turned 90 degrees
+    counter-clockwise (its x axis goes up the page, its y axis to the left, so the origin lands
+    bottom-right) and /Rotate 90 tells viewers to show the page upright again.
     """
     spaces = {1: b"/DeviceGray", 3: b"/DeviceRGB"}
-    page_w, page_h = height, width
+    landscape = width > height
+    page_w, page_h = min(width, height), max(width, height)
+    rotate = b" /Rotate 90" if landscape else b""
     media = b"[0 0 %.2f %.2f]" % (page_w, page_h)
     tmp = path + ".tmp"
     offsets = []  # offsets[n - 1] = byte offset of object n
@@ -122,12 +138,18 @@ def _write_pdf(path: str, width: float, height: float, sheets) -> None:
             obj(b"<< /Type /Pages /Count %d /Kids [%s] >>" % (len(sheets), kids))
             for i, (w, h, comps, data) in enumerate(sheets):
                 page, contents, image = 3 + 3 * i, 4 + 3 * i, 5 + 3 * i
-                scale = min(page_w / h, page_h / w)  # turned image: its height runs across the page
-                shown_w, shown_h = h * scale, w * scale
-                draw = b"q 0 %.4f %.4f 0 %.4f %.4f cm /Im0 Do Q" % (
-                    shown_h, -shown_w, (page_w + shown_w) / 2, (page_h - shown_h) / 2)
-                obj(b"<< /Type /Page /Parent 2 0 R /MediaBox %s /Contents %d 0 R "
-                    b"/Resources << /XObject << /Im0 %d 0 R >> >> >>" % (media, contents, image))
+                if landscape:
+                    scale = min(page_w / h, page_h / w)  # turned image: its height runs across the page
+                    shown_w, shown_h = h * scale, w * scale
+                    draw = b"q 0 %.4f %.4f 0 %.4f %.4f cm /Im0 Do Q" % (
+                        shown_h, -shown_w, (page_w + shown_w) / 2, (page_h - shown_h) / 2)
+                else:
+                    scale = min(page_w / w, page_h / h)
+                    shown_w, shown_h = w * scale, h * scale
+                    draw = b"q %.4f 0 0 %.4f %.4f %.4f cm /Im0 Do Q" % (
+                        shown_w, shown_h, (page_w - shown_w) / 2, (page_h - shown_h) / 2)
+                obj(b"<< /Type /Page /Parent 2 0 R /MediaBox %s%s /Contents %d 0 R "
+                    b"/Resources << /XObject << /Im0 %d 0 R >> >> >>" % (media, rotate, contents, image))
                 obj(b"<< /Length %d >>" % len(draw), draw)
                 obj(b"<< /Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace %s "
                     b"/BitsPerComponent 8 /Filter /FlateDecode /Length %d >>" % (w, h, spaces[comps], len(data)), data)
@@ -149,14 +171,15 @@ def _write_pdf(path: str, width: float, height: float, sheets) -> None:
 def impose_and_flatten(
     input_pdf: str,
     output_pdf: str,
-    paper_size: str = "A4 Landscape",
+    paper_size: str = "A4",
     dpi: int = 300,
     booklet: bool = False,
     margin: float = 12.0,
     gutter: float = 16.0,
     progress_callback=None,
+    orientation: str = "Landscape",
 ) -> str:
-    width, height = PAPER_SIZES.get(paper_size, PAPER_SIZES["A4 Landscape"])
+    width, height = sheet_size(paper_size, orientation)
 
     src = fitz.open(input_pdf)
     imposed = fitz.open()
@@ -166,12 +189,14 @@ def impose_and_flatten(
         if len(src) == 0:
             raise ValueError("This PDF has no pages.")
 
-        slot_width = (width - (2 * margin) - gutter) / 2.0
-        slot_height = height - (2 * margin)
-        left_rect = fitz.Rect(margin, margin, margin + slot_width, margin + slot_height)
-        right_rect = fitz.Rect(
-            margin + slot_width + gutter, margin, width - margin, margin + slot_height
-        )
+        if width > height:  # landscape: left and right
+            slot_width = (width - (2 * margin) - gutter) / 2.0
+            first_rect = fitz.Rect(margin, margin, margin + slot_width, height - margin)
+            second_rect = fitz.Rect(margin + slot_width + gutter, margin, width - margin, height - margin)
+        else:  # portrait: top and bottom
+            slot_height = (height - (2 * margin) - gutter) / 2.0
+            first_rect = fitz.Rect(margin, margin, width - margin, margin + slot_height)
+            second_rect = fitz.Rect(margin, margin + slot_height + gutter, width - margin, height - margin)
 
         pairs = compute_page_pairs(len(src), booklet=booklet)
         total = len(pairs)
@@ -205,10 +230,10 @@ def impose_and_flatten(
                     progress_callback(len(finished) / total)
 
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            for left_idx, right_idx in pairs:
+            for first_idx, second_idx in pairs:
                 sheet = imposed.new_page(width=width, height=height)
-                place(sheet, left_rect, left_idx)
-                place(sheet, right_rect, right_idx)
+                place(sheet, first_rect, first_idx)
+                place(sheet, second_rect, second_idx)
                 pix = sheet.get_pixmap(dpi=dpi, alpha=False)
                 w, h, comps, data = _sheet_bytes(pix)
                 del pix  # released on this thread, right now

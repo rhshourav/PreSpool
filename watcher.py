@@ -110,7 +110,8 @@ class SpoolWatcher(threading.Thread):
         self.emit("info", f"Watching for jobs printed to '{prn.VIRTUAL_NAME}'.")
         if not prn.find_sumatra():
             self.emit("info", "SumatraPDF is not bundled, so printing uses the Windows 'print' command. "
-                              "That needs Adobe Reader as the PDF app; Edge cannot print silently.")
+                              "That needs Adobe Reader as the PDF app; Edge cannot print silently. "
+                              "Paper size and booklet double-sided printing then come from the printer's preferences.")
         threading.Thread(target=self._prepare_loop, daemon=True, name="PreSpoolPrepare").start()
         threading.Thread(target=self._print_loop, daemon=True, name="PreSpoolPrint").start()
         try:
@@ -175,9 +176,12 @@ class SpoolWatcher(threading.Thread):
             cfg = settings.load()
             os.makedirs(TEMP_DIR, exist_ok=True)  # Disk Cleanup can remove it while PreSpool is running
             target = self._pick_printer(cfg)
-            self.emit("info", f"Job received. Preparing it for {target}...")
+            booklet = cfg["layout"] == "Booklet"
+            self.emit("info", f"Job received. Preparing {cfg['layout']}, {cfg['paper']} "
+                              f"{cfg['orientation'].lower()} for {target}...")
             started = time.perf_counter()
-            impose_and_flatten(job, out, cfg["paper"], int(cfg["dpi"]), cfg["layout"] == "Booklet")
+            impose_and_flatten(job, out, cfg["paper"], int(cfg["dpi"]), booklet,
+                               orientation=cfg["orientation"])
             seconds = time.perf_counter() - started
             keep = cfg.get("keep_folder")
             if keep:
@@ -185,7 +189,8 @@ class SpoolWatcher(threading.Thread):
         except Exception as exc:
             self._fail(job, out, exc)
             return
-        self._ready.put((job, out, target, seconds))
+        # paper and booklet travel with the job, so a settings change cannot split it from its sheets
+        self._ready.put((job, out, target, seconds, cfg["paper"], booklet))
 
     # ---------- stage 3: print + clean up ----------
     def _print_loop(self) -> None:
@@ -201,9 +206,9 @@ class SpoolWatcher(threading.Thread):
             self._retry_stuck()
         self._retry_stuck(force=True)  # one last try before the watcher stops
 
-    def _send(self, job: str, out: str, target: str, seconds: float) -> None:
+    def _send(self, job: str, out: str, target: str, seconds: float, paper: str, booklet: bool) -> None:
         try:
-            prn.print_pdf(out, target, lambda _msg: None)
+            prn.print_pdf(out, target, lambda _msg: None, paper=paper, booklet=booklet)
         except Exception as exc:
             self._fail(job, out, exc)
             return
