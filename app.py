@@ -7,6 +7,8 @@ Created by rhshourav.
     PreSpool.exe --auto file.pdf ...  no window: convert and print with the saved settings
     PreSpool.exe --install-printer    (administrator) create the PreSpool printer
     PreSpool.exe --uninstall-printer  (administrator) remove it
+
+Only one PreSpool runs at a time; the two printer commands above are the exception.
 """
 import argparse
 import ctypes
@@ -39,7 +41,6 @@ try:
 except ImportError:  # no tray: closing the window quits instead
     pystray = None
 
-LAYOUTS = {"2-Up": False, "Booklet": True}
 DPIS = {"150 DPI": 150, "200 DPI": 200, "300 DPI": 300}
 PAPER_FLAGS = {"a4": "A4", "letter": "Letter"}
 ORIENTATION_FLAGS = {"landscape": "Landscape", "portrait": "Portrait"}
@@ -49,26 +50,39 @@ NO_PRINTERS = "No printers found"
 AUTHOR = "rhshourav"
 
 
-def describe_sheet(orientation, booklet):
+def describe_sheet(orientation, layout):
     """Plain-words preview of what the chosen orientation and layout produce."""
+    if layout == settings.PASS_THROUGH:
+        return ("Your choices in the Print dialog stay as they are: page order, orientation and paper size, "
+                "at actual size. The paper, orientation and quality settings here are not used.")
     landscape = orientation == "Landscape"
     where = "side by side" if landscape else "one above the other"
-    if booklet:
+    if layout == "Booklet":
         fold = "down" if landscape else "across"
         return (f"Booklet: two pages {where}, printed double-sided (flip on short edge). "
                 f"Fold the stack {fold} the middle.")
     return f"Two pages {where} on each sheet. Single or double-sided follows your printer's preference."
 
 
-def run_job(pdf, printer_name, paper, orientation, booklet, dpi, do_print, out_dir, progress, log):
+def run_job(pdf, printer_name, paper, orientation, layout, dpi, do_print, out_dir, progress, log):
     """Convert, save, and (optionally) print one file. Used by the window and --auto.
 
     Printing with no keep folder is a throwaway job: the sheets are made in a temporary
     file that is deleted as soon as the printer has them. Saving, or printing with a keep
-    folder, leaves the processed PDF where the person asked for it.
+    folder, leaves the processed PDF where the person asked for it. Pass-through prints the
+    file itself, so there is nothing to convert or save.
     """
     if do_print and not printer_name:
         raise RuntimeError("No printer selected.")
+    if layout == settings.PASS_THROUGH:
+        if not do_print:
+            raise RuntimeError("Pass-through does not change the file, so there is nothing to save.")
+        log(f"Passing {os.path.basename(pdf)} through to {printer_name}...")
+        progress(0.5)
+        prn.print_pdf(pdf, printer_name, log, layout=layout)
+        log("Print job sent.")
+        progress(1.0)
+        return f"Sent to {printer_name}."
     temporary = bool(do_print) and not out_dir
     if temporary:
         sweep_old(TEMP_DIR)  # leftovers from a crash, or from a file that was in use earlier
@@ -78,10 +92,9 @@ def run_job(pdf, printer_name, paper, orientation, booklet, dpi, do_print, out_d
     else:
         out = default_output_path(pdf, out_dir)
     try:
-        layout = "booklet" if booklet else "2-up"
         log(f"Imposing and flattening: {paper} {orientation.lower()}, {layout}, {dpi} DPI...")
         started = time.perf_counter()
-        impose_and_flatten(pdf, out, paper, dpi, booklet, progress_callback=lambda f: progress(0.9 * f),
+        impose_and_flatten(pdf, out, paper, dpi, layout == "Booklet", progress_callback=lambda f: progress(0.9 * f),
                            orientation=orientation)
         log(f"Sheets ready in {time.perf_counter() - started:.1f} s.")
         if not temporary:
@@ -89,7 +102,7 @@ def run_job(pdf, printer_name, paper, orientation, booklet, dpi, do_print, out_d
         if do_print:
             progress(0.92)
             log(f"Sending to {printer_name}...")
-            prn.print_pdf(out, printer_name, log, paper=paper, booklet=booklet)
+            prn.print_pdf(out, printer_name, log, paper=paper, layout=layout)
             log("Print job sent.")
         progress(1.0)
         return f"Sent to {printer_name}." if temporary else out
@@ -103,6 +116,18 @@ def run_job(pdf, printer_name, paper, orientation, booklet, dpi, do_print, out_d
 
 def _short(path, n=52):
     return path if len(path) <= n else "..." + path[-(n - 3):]
+
+
+def _set_enabled(control, enabled):
+    """customtkinter only dims a disabled control's text, so grey its accent colour too."""
+    theme = ctk.ThemeManager.theme
+    off = ("gray55", "gray35")
+    if isinstance(control, ctk.CTkSegmentedButton):
+        keys, style = ("selected_color",), theme["CTkSegmentedButton"]
+    else:
+        keys, style = ("fg_color", "button_color"), theme["CTkOptionMenu"]
+    control.configure(state="normal" if enabled else "disabled",
+                      **{key: style[key] if enabled else off for key in keys})
 
 
 class App(ctk.CTk):
@@ -245,20 +270,25 @@ class App(ctk.CTk):
         self.orientation_var = ctk.StringVar(value=self.cfg["orientation"])
         self.layout_var = ctk.StringVar(value=self.cfg["layout"])
         self.dpi_var = ctk.StringVar(value=dpi)
-        # Two-way choices are segmented buttons: both options stay visible, one click switches.
-        for i, (title, var, values, widget) in enumerate([
-            ("Paper size", self.paper_var, settings.PAPERS, ctk.CTkOptionMenu),
-            ("Orientation", self.orientation_var, settings.ORIENTATIONS, ctk.CTkSegmentedButton),
-            ("Layout", self.layout_var, settings.LAYOUTS, ctk.CTkSegmentedButton),
-            ("Flatten quality", self.dpi_var, DPIS, ctk.CTkOptionMenu),
-        ]):
-            row, col = divmod(i, 2)
-            padx = (16, 6) if col == 0 else (6, 16)
-            ctk.CTkLabel(c, text=title, font=bold).grid(row=2 * row, column=col, sticky="w", padx=padx, pady=(10, 0))
-            widget(c, variable=var, values=list(values), dynamic_resizing=False,
-                   command=lambda _v: self._save()).grid(row=2 * row + 1, column=col, sticky="ew", padx=padx)
+        # Short choices are segmented buttons: every option stays visible, one click switches.
+        # Layout comes first and spans the card, because Pass-through turns the other three off.
+        self.sheet_options = []  # (label, control) pairs that Pass-through does not use
+        for title, var, values, widget, row, col, span in [
+            ("Layout", self.layout_var, settings.LAYOUTS, ctk.CTkSegmentedButton, 0, 0, 2),
+            ("Paper size", self.paper_var, settings.PAPERS, ctk.CTkOptionMenu, 2, 0, 1),
+            ("Orientation", self.orientation_var, settings.ORIENTATIONS, ctk.CTkSegmentedButton, 2, 1, 1),
+            ("Flatten quality", self.dpi_var, DPIS, ctk.CTkOptionMenu, 4, 0, 1),
+        ]:
+            padx = (16, 16) if span == 2 else (16, 6) if col == 0 else (6, 16)
+            label = ctk.CTkLabel(c, text=title, font=bold)
+            label.grid(row=row, column=col, columnspan=span, sticky="w", padx=padx, pady=(10, 0))
+            control = widget(c, variable=var, values=list(values), dynamic_resizing=False,
+                             command=lambda _v: self._save())
+            control.grid(row=row + 1, column=col, columnspan=span, sticky="ew", padx=padx)
+            if title != "Layout":
+                self.sheet_options.append((label, control))
         self.sheet_hint = ctk.CTkLabel(c, text="", anchor="w", justify="left", wraplength=500, text_color=MUTED)
-        self.sheet_hint.grid(row=4, column=0, columnspan=2, sticky="w", padx=16, pady=(10, 12))
+        self.sheet_hint.grid(row=6, column=0, columnspan=2, sticky="w", padx=16, pady=(10, 12))
 
         # the PreSpool printer in Windows
         c = self._card(sf, 2)
@@ -318,11 +348,22 @@ class App(ctk.CTk):
 
     def _refresh_summary(self):
         target = self._chosen_printer() or "(no printer chosen)"
-        orientation = self.orientation_var.get()
-        self.summary.configure(
-            text=f"Sends to {target}: {self.paper_var.get()} {orientation.lower()}, {self.layout_var.get()}, "
-                 f"{self.dpi_var.get()}. Change these in Settings.")
-        self.sheet_hint.configure(text=describe_sheet(orientation, LAYOUTS[self.layout_var.get()]))
+        orientation, layout = self.orientation_var.get(), self.layout_var.get()
+        passthrough = layout == settings.PASS_THROUGH
+        what = ("pass-through, printed as it is" if passthrough else
+                f"{self.paper_var.get()} {orientation.lower()}, {layout}, {self.dpi_var.get()}")
+        self.summary.configure(text=f"Sends to {target}: {what}. Change this in Settings.")
+        self.sheet_hint.configure(text=describe_sheet(orientation, layout))
+        for label, control in self.sheet_options:
+            label.configure(text_color=MUTED if passthrough else STRONG)
+            _set_enabled(control, not passthrough)
+        self._refresh_buttons()
+
+    def _refresh_buttons(self):
+        passthrough = self.layout_var.get() == settings.PASS_THROUGH
+        self.print_btn.configure(text="Print" if passthrough else "Convert & Print",
+                                 state="disabled" if self.busy else "normal")
+        self.save_btn.configure(state="disabled" if self.busy or passthrough else "normal")
 
     def _refresh_state(self):
         self.state_label.configure(
@@ -511,9 +552,7 @@ class App(ctk.CTk):
 
     def _set_busy(self, busy):
         self.busy = busy
-        state = "disabled" if busy else "normal"
-        self.print_btn.configure(state=state)
-        self.save_btn.configure(state=state)
+        self._refresh_buttons()
 
     def start(self, do_print):
         if self.busy:
@@ -526,7 +565,7 @@ class App(ctk.CTk):
             messagebox.showwarning("PreSpool", "No printer chosen. Pick one in Settings, or use Convert & Save Only.")
             return
         args = (self.pdf, name, self.paper_var.get(), self.orientation_var.get(),
-                LAYOUTS[self.layout_var.get()], DPIS[self.dpi_var.get()], do_print, self.keep_folder)
+                self.layout_var.get(), DPIS[self.dpi_var.get()], do_print, self.keep_folder)
         self._set_busy(True)
         self.progress.set(0)
         self.status.configure(text="Working...")
@@ -579,6 +618,7 @@ def parse_args():
     p.add_argument("--paper", choices=list(PAPER_FLAGS), help="default: the saved one")
     p.add_argument("--orientation", choices=list(ORIENTATION_FLAGS), help="default: the saved one")
     p.add_argument("--booklet", action="store_true")
+    p.add_argument("--pass-through", action="store_true", help="with --auto: print the file as it is")
     p.add_argument("--dpi", type=int, choices=list(DPIS.values()), help="default: the saved one")
     p.add_argument("--out-dir", help="output folder (default: next to the original)")
     p.add_argument("--install-printer", action="store_true", help="(administrator) create the PreSpool printer")
@@ -592,7 +632,7 @@ def run_headless(args, pdfs):
     name = args.printer or cfg["printer"] or prn.real_default_printer()
     paper = PAPER_FLAGS[args.paper] if args.paper else cfg["paper"]
     orientation = ORIENTATION_FLAGS[args.orientation] if args.orientation else cfg["orientation"]
-    booklet = args.booklet or cfg["layout"] == "Booklet"
+    layout = settings.PASS_THROUGH if args.pass_through else "Booklet" if args.booklet else cfg["layout"]
     dpi = args.dpi or int(cfg["dpi"])
     out_dir = args.out_dir or cfg["keep_folder"] or None
 
@@ -605,7 +645,7 @@ def run_headless(args, pdfs):
     errors = []
     for pdf in pdfs:
         try:
-            run_job(pdf, name, paper, orientation, booklet, dpi, not args.save_only, out_dir,
+            run_job(pdf, name, paper, orientation, layout, dpi, not args.save_only, out_dir,
                     lambda f: None, lambda s: None)
         except Exception as exc:
             errors.append(f"{os.path.basename(pdf)}: {exc}")
@@ -631,6 +671,11 @@ def main():
         sys.exit(winsetup.install_printer())
     if args.uninstall_printer:
         sys.exit(winsetup.uninstall_printer())
+    # Checked after the printer commands: the running window starts those as a second, elevated copy.
+    if not winsetup.claim_single_instance():
+        if not args.tray:  # a start at sign-in stays quiet
+            winsetup.tell_already_running()
+        sys.exit(1)
     pdfs = [p for p in args.pdfs if p.lower().endswith(".pdf")]
     if args.auto and pdfs:
         run_headless(args, pdfs)

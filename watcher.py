@@ -73,18 +73,23 @@ def _has_eof(path: str) -> bool | None:
         return None  # the spooler still has it open
 
 
+def _link_or_copy(source: str, dest: str) -> None:
+    """A hard link is instant; a copy is the fallback (other drive, FAT, share)."""
+    try:
+        os.link(source, dest)
+    except OSError:
+        shutil.copy2(source, dest)
+
+
 def _keep_copy(pdf: str, folder: str) -> None:
-    """Save a copy of the processed PDF. A hard link is instant; a copy is the fallback (other drive, FAT, share)."""
+    """Save a copy of the PDF that goes to the printer."""
     os.makedirs(folder, exist_ok=True)
     base = os.path.join(folder, f"PreSpool_{time.strftime('%Y%m%d_%H%M%S')}")
     dest, n = base + ".pdf", 1
     while os.path.exists(dest):  # two jobs in the same second must not overwrite each other
         n += 1
         dest = f"{base}_{n}.pdf"
-    try:
-        os.link(pdf, dest)
-    except OSError:
-        shutil.copy2(pdf, dest)
+    _link_or_copy(pdf, dest)
 
 
 class SpoolWatcher(threading.Thread):
@@ -176,12 +181,16 @@ class SpoolWatcher(threading.Thread):
             cfg = settings.load()
             os.makedirs(TEMP_DIR, exist_ok=True)  # Disk Cleanup can remove it while PreSpool is running
             target = self._pick_printer(cfg)
-            booklet = cfg["layout"] == "Booklet"
-            self.emit("info", f"Job received. Preparing {cfg['layout']}, {cfg['paper']} "
-                              f"{cfg['orientation'].lower()} for {target}...")
+            layout = cfg["layout"]
             started = time.perf_counter()
-            impose_and_flatten(job, out, cfg["paper"], int(cfg["dpi"]), booklet,
-                               orientation=cfg["orientation"])
+            if layout == settings.PASS_THROUGH:
+                self.emit("info", f"Job received. Passing it through to {target} as printed...")
+                _link_or_copy(job, out)  # same pipeline as other jobs: print, clean up, keep on failure
+            else:
+                self.emit("info", f"Job received. Preparing {layout}, {cfg['paper']} "
+                                  f"{cfg['orientation'].lower()} for {target}...")
+                impose_and_flatten(job, out, cfg["paper"], int(cfg["dpi"]), layout == "Booklet",
+                                   orientation=cfg["orientation"])
             seconds = time.perf_counter() - started
             keep = cfg.get("keep_folder")
             if keep:
@@ -189,8 +198,8 @@ class SpoolWatcher(threading.Thread):
         except Exception as exc:
             self._fail(job, out, exc)
             return
-        # paper and booklet travel with the job, so a settings change cannot split it from its sheets
-        self._ready.put((job, out, target, seconds, cfg["paper"], booklet))
+        # paper and layout travel with the job, so a settings change cannot split it from its sheets
+        self._ready.put((job, out, target, seconds, cfg["paper"], layout))
 
     # ---------- stage 3: print + clean up ----------
     def _print_loop(self) -> None:
@@ -206,9 +215,9 @@ class SpoolWatcher(threading.Thread):
             self._retry_stuck()
         self._retry_stuck(force=True)  # one last try before the watcher stops
 
-    def _send(self, job: str, out: str, target: str, seconds: float, paper: str, booklet: bool) -> None:
+    def _send(self, job: str, out: str, target: str, seconds: float, paper: str, layout: str) -> None:
         try:
-            prn.print_pdf(out, target, lambda _msg: None, paper=paper, booklet=booklet)
+            prn.print_pdf(out, target, lambda _msg: None, paper=paper, layout=layout)
         except Exception as exc:
             self._fail(job, out, exc)
             return

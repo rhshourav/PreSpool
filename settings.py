@@ -9,7 +9,8 @@ FILE = os.path.join(APP_DIR, "settings.json")
 
 PAPERS = ("A4", "Letter")
 ORIENTATIONS = ("Landscape", "Portrait")
-LAYOUTS = ("2-Up", "Booklet")
+PASS_THROUGH = "Pass-through"         # print each job as the Print dialog set it up: no imposing or flattening
+LAYOUTS = ("2-Up", "Booklet", PASS_THROUGH)
 
 DEFAULTS = {
     "printer": "",                    # the real printer finished sheets are sent to

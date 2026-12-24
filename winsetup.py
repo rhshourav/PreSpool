@@ -26,6 +26,8 @@ INSTALL_LOG = os.path.join(ROOT_DIR, "install.log")
 DRIVER = "Microsoft Print To PDF"
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+INSTANCE_MUTEX = r"Local\rhshourav.PreSpool"  # "Local" = one per signed-in Windows user
+_instance_handle = None
 
 _INSTALL_PS = r"""
 $ErrorActionPreference = 'Stop'
@@ -146,6 +148,41 @@ def send_test_page() -> None:
     """Windows' own test page, printed to the PreSpool queue."""
     subprocess.Popen(["rundll32.exe", "printui.dll,PrintUIEntry", "/k", f"/n{prn.VIRTUAL_NAME}"],
                      creationflags=NO_WINDOW)
+
+
+# ---------- one instance at a time ----------
+def claim_single_instance() -> bool:
+    """True if no other PreSpool is running for this user (and this one now holds the claim).
+
+    A named mutex rather than a lock file: Windows frees it when the process ends, however it
+    ends, so a crash can never leave PreSpool locked out.
+    """
+    global _instance_handle
+    if sys.platform != "win32":
+        return True
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateMutexW.restype = wintypes.HANDLE
+    kernel32.CreateMutexW.argtypes = (wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR)
+    ctypes.set_last_error(0)
+    _instance_handle = kernel32.CreateMutexW(None, False, INSTANCE_MUTEX)  # held until the process exits
+    # 183 = ERROR_ALREADY_EXISTS. 5 = ERROR_ACCESS_DENIED: the other copy is running as administrator.
+    return ctypes.get_last_error() not in (183, 5)
+
+
+def tell_already_running() -> None:
+    """A plain Windows message box: the refused copy never builds a window of its own."""
+    import ctypes
+
+    ctypes.windll.user32.MessageBoxW(
+        None,
+        "PreSpool is already running.\n\n"
+        "Use the open window, or the icon next to the clock (it may be behind the ^ arrow).",
+        "PreSpool",
+        0x40 | 0x10000,  # information icon, brought to the front
+    )
 
 
 # ---------- start with Windows ----------

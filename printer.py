@@ -74,16 +74,19 @@ def default_printer() -> str | None:
         return None
 
 
-def print_settings(paper: str, booklet: bool) -> str:
-    """SumatraPDF -print-settings for a finished PreSpool PDF.
+def print_settings(paper: str, layout: str) -> str:
+    """SumatraPDF -print-settings for one job.
 
-    Orientation is deliberately not listed: the PDF already carries it (see processor.py), and
+    Pass-through prints at actual size and lets Sumatra take the paper size and orientation from the
+    job itself. For sheets PreSpool made, orientation is deliberately not listed: the PDF already carries it (see processor.py), and
     Sumatra's "portrait"/"landscape" only rotate the content, never the paper. A booklet must be
     double-sided, flipped on the short edge; that is right for landscape and portrait sheets alike.
     2-Up keeps whatever single/double-sided preference the printer has.
     """
+    if layout == "Pass-through":
+        return "noscale"
     options = ["fit", f"paper={paper}"]
-    if booklet:
+    if layout == "Booklet":
         options.append("duplexshort")
     return ",".join(options)
 
@@ -125,15 +128,15 @@ def _print_with_shell(pdf_path: str, printer: str, log, wait_seconds: int) -> No
 
 
 def print_pdf(pdf_path: str, printer: str, log=print, fallback_wait: int = 20,
-              paper: str = "A4", booklet: bool = False) -> None:
+              paper: str = "A4", layout: str = "2-Up") -> None:
     if not HAVE_WIN32:
         raise RuntimeError("Printing needs Windows with pywin32 installed.")
     if printer.lower() == VIRTUAL_NAME.lower():
         raise RuntimeError("The target printer cannot be PreSpool itself. Pick the real printer in Settings.")
     exe = find_sumatra()
     if exe:
-        _print_with_sumatra(exe, pdf_path, printer, print_settings(paper, booklet), log)
+        _print_with_sumatra(exe, pdf_path, printer, print_settings(paper, layout), log)
     else:
-        if booklet:
+        if layout == "Booklet":
             log("Set the printer to double-sided, flip on short edge: the Windows print command cannot.")
         _print_with_shell(pdf_path, printer, log, fallback_wait)
